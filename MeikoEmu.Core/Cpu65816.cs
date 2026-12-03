@@ -2,6 +2,17 @@ using System;
 
 namespace MeikoEmu
 {
+    /// <summary>
+    /// Emulação do processador 65816 usado no Super Nintendo.
+    ///
+    /// Cobre a maior parte do conjunto de instruções (modos imediato, direct
+    /// page, absoluto, absoluto longo, indireto, indexado, stack relative,
+    /// etc.) e a troca entre modo de emulação (6502) e modo nativo (16-bit).
+    ///
+    /// O que NÃO está aqui (de propósito, para manter isso administrável):
+    /// contagem de ciclos ciclo-a-ciclo exata, NMI/IRQ vindos da PPU/APU,
+    /// e DMA/HDMA. Esses dependem da PPU, que ainda é um stub no Bus.cs.
+    /// </summary>
     public class Cpu65816
     {
         private readonly Bus _bus;
@@ -514,6 +525,10 @@ namespace MeikoEmu
             if (cond) PC = (ushort)(PC + offset);
         }
 
+        /// <summary>
+        /// Executa uma instrução. Retorna false se encontrou um opcode ainda
+        /// não implementado (CPU para, útil pra saber até onde foi).
+        /// </summary>
         public bool Step()
         {
             ushort opPC = PC;
@@ -793,6 +808,8 @@ namespace MeikoEmu
                 case 0x32: { var a = AddrDPIndirect(); OpAnd(a.bank, a.addr); break; }
                 case 0x27: { var a = AddrDPIndirectLong(); OpAnd(a.bank, a.addr); break; }
                 case 0x37: { var a = AddrDPIndirectLongY(); OpAnd(a.bank, a.addr); break; }
+                case 0x23: { var a = AddrStackRel(); OpAnd(a.bank, a.addr); break; }
+                case 0x33: { var a = AddrStackRelIndirectY(); OpAnd(a.bank, a.addr); break; }
 
                 case 0x09: { if (Is8BitA) { byte imm = FetchByte(); A = (ushort)((A & 0xFF00) | ((A | imm) & 0xFF)); SetNZ8((byte)A); } else { ushort imm = FetchWord(); A |= imm; SetNZ16(A); } break; }
                 case 0x05: { var a = AddrDP(); OpOra(a.bank, a.addr); break; }
@@ -807,6 +824,8 @@ namespace MeikoEmu
                 case 0x12: { var a = AddrDPIndirect(); OpOra(a.bank, a.addr); break; }
                 case 0x07: { var a = AddrDPIndirectLong(); OpOra(a.bank, a.addr); break; }
                 case 0x17: { var a = AddrDPIndirectLongY(); OpOra(a.bank, a.addr); break; }
+                case 0x03: { var a = AddrStackRel(); OpOra(a.bank, a.addr); break; }
+                case 0x13: { var a = AddrStackRelIndirectY(); OpOra(a.bank, a.addr); break; }
 
                 case 0x49: { if (Is8BitA) { byte imm = FetchByte(); A = (ushort)((A & 0xFF00) | ((A ^ imm) & 0xFF)); SetNZ8((byte)A); } else { ushort imm = FetchWord(); A ^= imm; SetNZ16(A); } break; }
                 case 0x45: { var a = AddrDP(); OpEor(a.bank, a.addr); break; }
@@ -821,6 +840,8 @@ namespace MeikoEmu
                 case 0x52: { var a = AddrDPIndirect(); OpEor(a.bank, a.addr); break; }
                 case 0x47: { var a = AddrDPIndirectLong(); OpEor(a.bank, a.addr); break; }
                 case 0x57: { var a = AddrDPIndirectLongY(); OpEor(a.bank, a.addr); break; }
+                case 0x43: { var a = AddrStackRel(); OpEor(a.bank, a.addr); break; }
+                case 0x53: { var a = AddrStackRelIndirectY(); OpEor(a.bank, a.addr); break; }
 
                 // ---- BIT ----
                 case 0x89: { if (Is8BitA) { byte imm = FetchByte(); SetFlag(FLAG_Z, ((A & 0xFF) & imm) == 0); } else { ushort imm = FetchWord(); SetFlag(FLAG_Z, (A & imm) == 0); } break; } // BIT # (não afeta N/V)
@@ -910,6 +931,11 @@ namespace MeikoEmu
             }
         }
 
+        /// <summary>
+        /// Dispara uma interrupção NMI (chamada uma vez por frame, no início
+        /// do V-Blank, se habilitada em NMITIMEN). Empilha o estado e pula
+        /// para o vetor de NMI.
+        /// </summary>
         public void TriggerNmi()
         {
             if (!E) Push8(PB);
@@ -921,6 +947,10 @@ namespace MeikoEmu
             PC = Read16(0, E ? (ushort)0xFFFA : (ushort)0xFFEA);
         }
 
+        /// <summary>
+        /// Dispara uma interrupção IRQ (usada por alguns jogos via H/V-IRQ
+        /// da PPU). Só age se a flag I estiver desabilitada.
+        /// </summary>
         public void TriggerIrq()
         {
             if (GetFlag(FLAG_I)) return;
@@ -930,6 +960,21 @@ namespace MeikoEmu
             SetFlag(FLAG_I, true);
             PB = 0;
             PC = Read16(0, E ? (ushort)0xFFFE : (ushort)0xFFEE);
+        }
+
+        public void SaveState(System.IO.BinaryWriter w)
+        {
+            w.Write(A); w.Write(X); w.Write(Y); w.Write(SP); w.Write(D);
+            w.Write(DB); w.Write(PB); w.Write(PC); w.Write(P); w.Write(E);
+            w.Write(Cycles); w.Write(InstructionsExecuted);
+        }
+
+        public void LoadState(System.IO.BinaryReader r)
+        {
+            A = r.ReadUInt16(); X = r.ReadUInt16(); Y = r.ReadUInt16(); SP = r.ReadUInt16(); D = r.ReadUInt16();
+            DB = r.ReadByte(); PB = r.ReadByte(); PC = r.ReadUInt16(); P = r.ReadByte(); E = r.ReadBoolean();
+            Cycles = r.ReadInt64(); InstructionsExecuted = r.ReadInt64();
+            UnknownOpcode = null; Stopped = false;
         }
 
         public string DumpRegisters()

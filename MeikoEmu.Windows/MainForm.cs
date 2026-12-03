@@ -26,6 +26,11 @@ namespace MeikoEmu.Windows
         private string _haltReason = "";
         private bool _autoCacheDone;
         private static readonly string CacheFolder = Path.Combine(AppContext.BaseDirectory, "cache");
+        private static readonly string SaveFolder = Path.Combine(AppContext.BaseDirectory, "save");
+        private readonly Stopwatch _autoSaveClock = Stopwatch.StartNew();
+        private const int AutoSaveIntervalSeconds = 15;
+        private WaveOutPlayer? _audio;
+        private readonly ToolStripMenuItem _muteItem;
 
         private readonly Stopwatch _fpsClock = Stopwatch.StartNew();
         private int _framesSinceFpsTick;
@@ -44,21 +49,30 @@ namespace MeikoEmu.Windows
             fileMenu.DropDownItems.Add(new ToolStripMenuItem("Carregar ROM...", null, (s, e) => OpenRomDialog())
             { ShortcutKeys = Keys.Control | Keys.O });
             fileMenu.DropDownItems.Add(new ToolStripSeparator());
+            fileMenu.DropDownItems.Add(new ToolStripMenuItem("Salvar jogo agora", null, (s, e) => SaveGameNow(manual: true))
+            { ShortcutKeys = Keys.Control | Keys.S });
+            fileMenu.DropDownItems.Add(new ToolStripSeparator());
             fileMenu.DropDownItems.Add(new ToolStripMenuItem("Sair", null, (s, e) => Close()));
             menu.Items.Add(fileMenu);
 
             var debugMenu = new ToolStripMenuItem("Debug");
             _showFpsItem = new ToolStripMenuItem("Mostrar FPS") { CheckOnClick = true };
             _showDebugItem = new ToolStripMenuItem("Mostrar informações de debug") { CheckOnClick = true };
+            _muteItem = new ToolStripMenuItem("Mudo") { CheckOnClick = true };
             debugMenu.DropDownItems.Add(_showFpsItem);
             debugMenu.DropDownItems.Add(_showDebugItem);
             debugMenu.DropDownItems.Add(new ToolStripSeparator());
             debugMenu.DropDownItems.Add(new ToolStripMenuItem("Atualizar cache de sprites (pasta \"cache\")", null,
                 (s, e) => ExportSpriteCacheNow()));
+            debugMenu.DropDownItems.Add(_muteItem);
             menu.Items.Add(debugMenu);
 
             Controls.Add(menu);
             MainMenuStrip = menu;
+
+            // Áudio: buffer do tamanho de ~1 frame de vídeo (32kHz/60Hz).
+            try { _audio = new WaveOutPlayer(EmulatorCore.AudioSampleRate, 2, EmulatorCore.AudioSampleRate / 60 + 4); }
+            catch { _audio = null; } // sem áudio disponível, segue sem som em vez de travar
 
             _screen = new PictureBox
             {
@@ -70,12 +84,14 @@ namespace MeikoEmu.Windows
             _screen.Paint += Screen_Paint;
             Controls.Add(_screen);
 
+            // Janela do tamanho exato do jogo (+ a barra de menu), sem
+            // nenhum texto ou painel extra embaixo.
             ClientSize = new Size(Ppu.ScreenWidth * Scale, Ppu.ScreenHeight * Scale + menu.Height);
 
             KeyDown += MainForm_KeyDown;
             KeyUp += MainForm_KeyUp;
 
-            _timer = new System.Windows.Forms.Timer { Interval = 16 };
+            _timer = new System.Windows.Forms.Timer { Interval = 16 }; // ~60 Hz (aproximado, não cravado em VSync real)
             _timer.Tick += Timer_Tick;
 
             if (!string.IsNullOrEmpty(romPath))
@@ -103,9 +119,25 @@ namespace MeikoEmu.Windows
                 _autoCacheDone = false;
                 _bitmap = new Bitmap(Ppu.ScreenWidth, Ppu.ScreenHeight, PixelFormat.Format32bppRgb);
                 _screen.Image = _bitmap;
-                Text = $"MeikoEmu - {_emu.Rom.Title}";
+
+                // Tenta carregar o estado completo de um boot já feito antes
+                // (pula a inicialização inteira, "roda direto da memória").
+                // Se não tiver cache ainda, segue o boot normal e o cache é
+                // criado automaticamente mais abaixo (ver Timer_Tick).
+                bool fromCache = _emu.TryLoadBootCache(CacheFolder);
+
+                // O save do jogo (SRAM) é carregado por cima, tanto faz se
+                // veio do cache de boot ou do boot normal.
+                bool hadSave = _emu.TryLoadGame(SaveFolder);
+
+                string status = fromCache ? " (boot em cache)" : "";
+                status += hadSave ? " (save carregado)" : "";
+                Text = $"MeikoEmu - {_emu.Rom.Title}{status}";
+
+                _autoCacheDone = fromCache; // se já veio do cache, não precisa gerar de novo
                 _framesSinceFpsTick = 0;
                 _fpsClock.Restart();
+                _autoSaveClock.Restart();
                 _timer.Start();
             }
             catch (Exception ex)
@@ -134,9 +166,19 @@ namespace MeikoEmu.Windows
 
             DrawFramebuffer();
 
+            if (_audio != null && !_muteItem.Checked)
+            {
+                _audio.Submit(_emu.AudioBuffer, _emu.AudioSamplesReady * 2);
+            }
+
+            // Assim que as primeiras texturas provavelmente já carregaram
+            // (depois de ~2 segundos), salva o cache de BOOT (pra próxima
+            // vez carregar isso tudo instantâneo) e exporta o cache de
+            // sprites, automaticamente, sem precisar que o usuário peça.
             if (!_autoCacheDone && _emu.TotalFrames >= 120)
             {
                 _autoCacheDone = true;
+                try { _emu.SaveBootCache(CacheFolder); } catch { /* não interrompe o jogo */ }
                 TryExportSpriteCache(auto: true);
             }
 
@@ -146,6 +188,12 @@ namespace MeikoEmu.Windows
                 _currentFps = _framesSinceFpsTick / _fpsClock.Elapsed.TotalSeconds;
                 _framesSinceFpsTick = 0;
                 _fpsClock.Restart();
+            }
+
+            if (_autoSaveClock.Elapsed.TotalSeconds >= AutoSaveIntervalSeconds)
+            {
+                _autoSaveClock.Restart();
+                SaveGameNow(manual: false);
             }
 
             _screen.Invalidate();
@@ -183,6 +231,10 @@ namespace MeikoEmu.Windows
             }
         }
 
+        /// <summary>
+        /// Desenha os overlays de FPS/debug POR CIMA da imagem do jogo, sem
+        /// ocupar espaço fixo na janela (só aparece se habilitado no menu).
+        /// </summary>
         private void Screen_Paint(object? sender, PaintEventArgs e)
         {
             var g = e.Graphics;
@@ -222,8 +274,43 @@ namespace MeikoEmu.Windows
             }
         }
 
+        /// <summary>
+        /// Salva a SRAM (save do jogo) na pasta "save". Chamado sozinho a
+        /// cada <see cref="AutoSaveIntervalSeconds"/> segundos, ao fechar a
+        /// janela, e manualmente via Arquivo > Salvar jogo agora.
+        /// </summary>
+        private void SaveGameNow(bool manual)
+        {
+            if (_emu == null) return;
+            try
+            {
+                string path = _emu.SaveGame(SaveFolder);
+                if (manual)
+                {
+                    MessageBox.Show(this, $"Jogo salvo em:\n{path}", "Salvo",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (manual)
+                {
+                    MessageBox.Show(this, $"Não foi possível salvar:\n{ex.Message}", "Erro",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                // Auto-save silencioso: uma falha aqui não deve interromper o jogo.
+            }
+        }
+
         private void ExportSpriteCacheNow() => TryExportSpriteCache(auto: false);
 
+        /// <summary>
+        /// Decodifica todos os sprites que estão na VRAM agora (nas 8
+        /// paletas de OBJ) e salva como imagens .bmp na pasta "cache", ao
+        /// lado do executável. Útil pra ver se as texturas carregaram
+        /// direito e também evita redecodificar tudo do zero se for
+        /// reaproveitado depois.
+        /// </summary>
         private void TryExportSpriteCache(bool auto)
         {
             if (_emu == null) return;
@@ -248,6 +335,7 @@ namespace MeikoEmu.Windows
                     MessageBox.Show(this, $"Não foi possível salvar o cache:\n{ex.Message}", "Erro",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
+                // Em modo automático, uma falha aqui não deve interromper o jogo.
             }
         }
 
@@ -278,6 +366,8 @@ namespace MeikoEmu.Windows
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _timer.Stop();
+            SaveGameNow(manual: false); // garante que o save mais recente não se perde ao fechar
+            _audio?.Dispose();
             base.OnFormClosing(e);
         }
     }

@@ -1,7 +1,21 @@
 using System;
+using System.IO;
 
 namespace MeikoEmu
 {
+    /// <summary>
+    /// PPU (Picture Processing Unit) simplificada do SNES.
+    ///
+    /// Implementa memória de vídeo real (VRAM/CGRAM/OAM) e os registradores
+    /// mais usados, e sabe renderizar um frame completo (256x224) combinando
+    /// até 4 camadas de fundo (tiles 8x8, 2bpp ou 4bpp) e sprites (8x8/16x16).
+    ///
+    /// Simplificações assumidas (documentadas, não escondidas):
+    ///  - Sem Modo 7 (rotação/escala) - trata como Modo 1.
+    ///  - Sem HDMA, sem color math, sem janelas (windows), sem mosaico.
+    ///  - Sem tiles de fundo 16x16 (sempre 8x8) - cobre a maioria das telas.
+    ///  - Scroll é aplicado uma vez por frame (não por scanline).
+    /// </summary>
     public class Ppu
     {
         public const int ScreenWidth = 256;
@@ -15,6 +29,15 @@ namespace MeikoEmu
         public byte INIDISP, OBSEL, BGMODE, MOSAIC;
         public byte[] BGSC = new byte[4];   // BG1SC..BG4SC
         public byte BG12NBA, BG34NBA;
+        // Scroll de cada camada de fundo. GRANDE BUG CORRIGIDO AQUI: isso
+        // era um byte (8 bits, 0-255), mas o scroll de verdade do SNES é de
+        // 16 bits (os registradores BGxHOFS/VOFS são escritos em DOIS bytes
+        // consecutivos: o primeiro fica "represado" num latch, o segundo
+        // combina os dois num valor de 16 bits). Com só 8 bits, qualquer
+        // nível que rolasse além de 255 pixels tinha a posição de scroll
+        // truncada e "embrulhava" errado, fazendo a tela mostrar sempre o
+        // mesmo pedaço (repetido) do mapa de fundo em vez do trecho certo
+        // — exatamente o efeito de "textura/padrão repetido cobrindo tudo".
         public int[] BGOFS_H = new int[4];
         public int[] BGOFS_V = new int[4];
         private readonly bool[] _hOfsToggle = new bool[4];
@@ -77,6 +100,9 @@ namespace MeikoEmu
 
         private void WriteBgOfsH(int bg, byte value)
         {
+            // Jogos sempre escrevem esse registrador em DOIS passos: byte
+            // baixo primeiro, depois o byte alto. A primeira escrita só
+            // fica guardada num latch; a segunda monta o valor de 16 bits.
             if (!_hOfsToggle[bg])
             {
                 _hOfsLatch[bg] = value;
@@ -147,6 +173,7 @@ namespace MeikoEmu
             }
         }
 
+        /// <summary>Escrita "crua" direta de byte na VRAM, usada pelo DMA.</summary>
         public void DmaWriteVmData(bool high, byte value) => WriteVram(high ? 1 : 0, value);
         public void DmaWriteCgData(byte value) => WriteCgData(value);
         public void DmaWriteOamData(byte value) => WriteOamData(value);
@@ -160,6 +187,13 @@ namespace MeikoEmu
             return (r << 16) | (g << 8) | b;
         }
 
+        /// <summary>
+        /// Decodifica TODOS os tiles de sprite atualmente carregados na VRAM
+        /// (as duas "name tables" de OBJ, conforme OBSEL) como uma única
+        /// folha de sprites (sprite sheet). Serve tanto como cache (evita
+        /// redecodificar tile por tile toda hora) quanto como ferramenta de
+        /// debug visual pra ver se as texturas carregaram certo.
+        /// </summary>
         public int[] DecodeSpriteSheet(out int sheetWidth, out int sheetHeight, int palette = 0)
         {
             const int tilesPerRow = 16;
@@ -219,6 +253,7 @@ namespace MeikoEmu
             return b0 | (b1 << 1);
         }
 
+        /// <summary>Renderiza o frame atual (chamar uma vez por V-Blank).</summary>
         public void RenderFrame()
         {
             bool forcedBlank = (INIDISP & 0x80) != 0;
@@ -229,6 +264,8 @@ namespace MeikoEmu
             }
 
             int mode = BGMODE & 0x07;
+            // Mapeamento de bpp por camada conforme o modo gráfico (simplificado):
+            // Modo 0: todas 2bpp | Modo 1: BG1/BG2 4bpp, BG3 2bpp | outros: tratamos como modo1.
             int[] bpp = mode switch
             {
                 0 => new[] { 2, 2, 2, 2 },
@@ -270,17 +307,26 @@ namespace MeikoEmu
             int hOfs = BGOFS_H[bg];
             int vOfs = BGOFS_V[bg];
 
+            // BGMODE bits 4-7 escolhem tile de 8x8 ou 16x16 por camada (bit
+            // 4+bg). Um tile "grande" de 16x16 é montado de 4 tiles de 8x8
+            // (mesma disposição 2x2 usada pelos sprites grandes) — gap
+            // conhecido que faltava cobrir.
+            bool bigTile = ((BGMODE >> (4 + bg)) & 1) != 0;
+            int tileSize = bigTile ? 16 : 8;
+            int mapWidthPixels = mapWidthTiles * tileSize;
+            int mapHeightPixels = mapHeightTiles * tileSize;
+
             for (int y = 0; y < ScreenHeight; y++)
             {
-                int worldY = (y + vOfs) & (mapHeightTiles * 8 - 1);
-                int tileRow = worldY / 8;
-                int rowInTile = worldY % 8;
+                int worldY = (y + vOfs) & (mapHeightPixels - 1);
+                int tileRow = worldY / tileSize;
+                int rowInTile = worldY % tileSize;
 
                 for (int x = 0; x < ScreenWidth; x++)
                 {
-                    int worldX = (x + hOfs) & (mapWidthTiles * 8 - 1);
-                    int tileCol = worldX / 8;
-                    int colInTile = worldX % 8;
+                    int worldX = (x + hOfs) & (mapWidthPixels - 1);
+                    int tileCol = worldX / tileSize;
+                    int colInTile = worldX % tileSize;
 
                     int mapW32Blocks = mapWidthTiles / 32;
                     int blockX = tileCol / 32, blockY = tileRow / 32;
@@ -292,15 +338,28 @@ namespace MeikoEmu
                     int entryHi = Vram[(entryByteAddr + 1) % Vram.Length];
                     int entry = entryLo | (entryHi << 8);
 
+                    // Formato real da entrada do tilemap (16 bits):
+                    // bit15=flip vertical, bit14=flip horizontal, bit13=prioridade,
+                    // bits12-10=paleta (3 bits), bits9-0=número do tile.
                     int tileNum = entry & 0x3FF;
                     int palette = (entry >> 10) & 0x07;
                     bool flipH = (entry & 0x4000) != 0;
                     bool flipV = (entry & 0x8000) != 0;
 
-                    int effRow = flipV ? 7 - rowInTile : rowInTile;
-                    int effCol = flipH ? 7 - colInTile : colInTile;
+                    int rowInSub = rowInTile, colInSub = colInTile, actualTileNum = tileNum;
+                    if (bigTile)
+                    {
+                        int subRow = rowInTile / 8, subCol = colInTile / 8;
+                        rowInSub = rowInTile % 8; colInSub = colInTile % 8;
+                        if (flipV) subRow = 1 - subRow;
+                        if (flipH) subCol = 1 - subCol;
+                        actualTileNum = tileNum + subCol + subRow * 16;
+                    }
 
-                    int tileWordAddr = chrBaseWords + tileNum * (bppEff == 4 ? 16 : 8);
+                    int effRow = flipV ? 7 - rowInSub : rowInSub;
+                    int effCol = flipH ? 7 - colInSub : colInSub;
+
+                    int tileWordAddr = chrBaseWords + actualTileNum * (bppEff == 4 ? 16 : 8);
                     int pix = bppEff == 4
                         ? Decode4bppPixel(tileWordAddr, effRow, effCol)
                         : Decode2bppPixel(tileWordAddr, effRow, effCol);
@@ -313,11 +372,50 @@ namespace MeikoEmu
             }
         }
 
+        public void SaveState(BinaryWriter w)
+        {
+            w.Write(Vram); w.Write(Cgram); w.Write(Oam);
+            w.Write(INIDISP); w.Write(OBSEL); w.Write(BGMODE); w.Write(MOSAIC);
+            foreach (var v in BGSC) w.Write(v);
+            w.Write(BG12NBA); w.Write(BG34NBA);
+            foreach (var v in BGOFS_H) w.Write(v);
+            foreach (var v in BGOFS_V) w.Write(v);
+            foreach (var v in _hOfsToggle) w.Write(v);
+            foreach (var v in _vOfsToggle) w.Write(v);
+            foreach (var v in _hOfsLatch) w.Write(v);
+            foreach (var v in _vOfsLatch) w.Write(v);
+            w.Write(TM); w.Write(TS);
+            w.Write(_vmaddr); w.Write(_vmain);
+            w.Write(_cgaddrByteIndex); w.Write(_cgramHighLatch); w.Write(_cgramLowByte);
+            w.Write(_oamAddr); w.Write(_oamHighLatch); w.Write(_oamLowByte);
+        }
+
+        public void LoadState(BinaryReader r)
+        {
+            Array.Copy(r.ReadBytes(Vram.Length), Vram, Vram.Length);
+            Array.Copy(r.ReadBytes(Cgram.Length), Cgram, Cgram.Length);
+            Array.Copy(r.ReadBytes(Oam.Length), Oam, Oam.Length);
+            INIDISP = r.ReadByte(); OBSEL = r.ReadByte(); BGMODE = r.ReadByte(); MOSAIC = r.ReadByte();
+            for (int i = 0; i < 4; i++) BGSC[i] = r.ReadByte();
+            BG12NBA = r.ReadByte(); BG34NBA = r.ReadByte();
+            for (int i = 0; i < 4; i++) BGOFS_H[i] = r.ReadInt32();
+            for (int i = 0; i < 4; i++) BGOFS_V[i] = r.ReadInt32();
+            for (int i = 0; i < 4; i++) _hOfsToggle[i] = r.ReadBoolean();
+            for (int i = 0; i < 4; i++) _vOfsToggle[i] = r.ReadBoolean();
+            for (int i = 0; i < 4; i++) _hOfsLatch[i] = r.ReadByte();
+            for (int i = 0; i < 4; i++) _vOfsLatch[i] = r.ReadByte();
+            TM = r.ReadByte(); TS = r.ReadByte();
+            _vmaddr = r.ReadUInt16(); _vmain = r.ReadByte();
+            _cgaddrByteIndex = r.ReadUInt16(); _cgramHighLatch = r.ReadBoolean(); _cgramLowByte = r.ReadByte();
+            _oamAddr = r.ReadUInt16(); _oamHighLatch = r.ReadBoolean(); _oamLowByte = r.ReadByte();
+        }
+
         private void DrawSprites()
         {
             if (((TM >> 4) & 1) == 0) return; // sprites desabilitados no main screen
 
             int sizeSel = (OBSEL >> 5) & 0x07;
+            // pares (pequeno, grande) em tiles; cobrimos os casos mais comuns
             (int sm, int lg) sizes = sizeSel switch
             {
                 0 => (8, 16),
@@ -330,11 +428,41 @@ namespace MeikoEmu
             };
             int chrBaseWords = (OBSEL & 0x07) * 0x2000;
 
-            for (int i = 0; i < 128; i++)
+            // 128 sprites, 4 bytes cada nos primeiros 512 bytes, MAIS uma
+            // segunda tabela de 32 bytes (2 bits por sprite) com o 9º bit
+            // do X e o seletor de tamanho pequeno/grande. Antes eu estava
+            // lendo o bit de tamanho do byte de atributo errado (byte 3,
+            // que na verdade é só paleta/prioridade/flip) — isso fazia
+            // sprites pequenos serem desenhados como se fossem grandes (ou
+            // vice-versa), lendo tiles vizinhos errados: a causa mais
+            // provável do "sprite quebrado".
+            //
+            // Ordem de desenho corrigida aqui: cada sprite tem 2 bits de
+            // prioridade (0-3) no byte de atributo. No hardware real,
+            // sprites de prioridade maior ficam por cima dos de prioridade
+            // menor, e dentro da MESMA prioridade, o de índice OAM menor
+            // fica por cima. Antes a gente ignorava isso e desenhava sempre
+            // na ordem crua do índice (0 primeiro, sobreposto por todos os
+            // outros) — então sprites de prioridade baixa podiam tampar
+            // sprites de prioridade alta por engano. Agora ordenamos antes
+            // de desenhar: prioridade crescente, e dentro dela índice
+            // decrescente — assim quem deveria ficar por cima é desenhado
+            // por último.
+            var order = new System.Collections.Generic.List<int>(128);
+            for (int i = 0; i < 128; i++) order.Add(i);
+            order.Sort((ia, ib) =>
+            {
+                int prioA = (Oam[ia * 4 + 3] >> 4) & 0x03;
+                int prioB = (Oam[ib * 4 + 3] >> 4) & 0x03;
+                if (prioA != prioB) return prioA.CompareTo(prioB);
+                return ib.CompareTo(ia); // mesmo nível: índice maior desenha primeiro (menor fica por cima)
+            });
+
+            foreach (int i in order)
             {
                 int o = i * 4;
                 byte y = Oam[o + 1];
-                if (y >= 0xE0) continue;
+                if (y >= 0xE0) continue; // fora da tela (convenção comum pra "sprite oculto")
                 byte xLow = Oam[o];
                 byte tileLow = Oam[o + 2];
                 byte attr = Oam[o + 3];

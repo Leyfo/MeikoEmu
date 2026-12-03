@@ -1,5 +1,10 @@
 namespace MeikoEmu
 {
+    /// <summary>
+    /// Representa o estado de um controle de SNES. O layout de bits do
+    /// registrador de leitura automática (0x4218/0x4219) é:
+    /// B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R,0,0,0,0
+    /// </summary>
     public class Joypad
     {
         public bool B, Y, Select, Start, Up, Down, Left, Right, A, X, L, R;

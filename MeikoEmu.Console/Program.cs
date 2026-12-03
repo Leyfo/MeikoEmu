@@ -35,7 +35,7 @@ Console.WriteLine($"\nFrames completos: {ran}");
 Console.WriteLine(emu.Cpu.DumpRegisters());
 Console.WriteLine($"Instruções totais: {emu.Cpu.InstructionsExecuted}  Leituras: {emu.Bus.TotalReads}  Escritas: {emu.Bus.TotalWrites}");
 
-// Estatistica simples pra saber se a VRAM/CGRAM receberam algo (sinal de que DMA/decompressao rodaram)
+// Estatística simples pra saber se a VRAM/CGRAM receberam algo (sinal de que DMA/decompressão rodaram)
 int vramNonZero = 0;
 foreach (var b in emu.Bus.Ppu.Vram) if (b != 0) vramNonZero++;
 int cgramNonZero = 0;
@@ -43,11 +43,13 @@ foreach (var b in emu.Bus.Ppu.Cgram) if (b != 0) cgramNonZero++;
 Console.WriteLine($"Bytes não-zero na VRAM: {vramNonZero} / {emu.Bus.Ppu.Vram.Length}");
 Console.WriteLine($"Bytes não-zero na CGRAM: {cgramNonZero} / {emu.Bus.Ppu.Cgram.Length}");
 
-SaveFramebufferAsBmp(emu.Framebuffer, Ppu.ScreenWidth, Ppu.ScreenHeight, "/home/claude/MeikoEmu/frame_output.bmp");
+SaveFramebufferAsBmp(emu.Framebuffer, Ppu.ScreenWidth, Ppu.ScreenHeight, "/home/claude/MeikoEmuV3/frame_output.bmp");
 Console.WriteLine("\nFramebuffer salvo em frame_output.bmp");
 
 static void SaveFramebufferAsBmp(int[] fb, int width, int height, string path)
 {
+    // BMP 24-bit simples, sem dependências externas (System.Drawing não é
+    // necessário aqui — isso é só pra eu inspecionar o resultado no Linux).
     int rowSize = (width * 3 + 3) / 4 * 4;
     int dataSize = rowSize * height;
     int fileSize = 54 + dataSize;

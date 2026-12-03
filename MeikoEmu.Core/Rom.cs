@@ -11,6 +11,10 @@ namespace MeikoEmu
         Unknown
     }
 
+    /// <summary>
+    /// Representa uma ROM de Super Nintendo carregada em memória, já sem
+    /// o header de 512 bytes usado por alguns copiadores antigos (.smc).
+    /// </summary>
     public class Rom
     {
         public byte[] Data { get; }
@@ -24,6 +28,9 @@ namespace MeikoEmu
         {
             byte[] raw = File.ReadAllBytes(path);
 
+            // Arquivos .smc às vezes trazem 512 bytes extras de header de
+            // copiadora no início. ROMs "limpas" são múltiplos exatos de
+            // 1024 bytes; se sobrar um resto de 512, removemos esse header.
             int remainder = raw.Length % 1024;
             if (remainder == 512)
             {
@@ -40,6 +47,9 @@ namespace MeikoEmu
 
         private void ParseHeader()
         {
+            // Tenta primeiro como LoROM (cabeçalho interno em 0x7FC0),
+            // depois como HiROM (0xFFC0), e valida comparando o checksum
+            // declarado com a soma real dos bytes da ROM.
             if (TryHeaderAt(0x7FC0, out var loInfo))
             {
                 Mode = MapMode.LoROM;
@@ -54,6 +64,8 @@ namespace MeikoEmu
                 return;
             }
 
+            // Não achou nada plausível: assume LoROM mesmo assim (muitos
+            // hacks/roms "sujas" não batem checksum) e segue em frente.
             Mode = MapMode.LoROM;
             if (Data.Length >= 0x7FE0)
             {
@@ -69,8 +81,11 @@ namespace MeikoEmu
             ushort complement = (ushort)(Data[offset + 0x1C] | (Data[offset + 0x1D] << 8));
             ushort checksum = (ushort)(Data[offset + 0x1E] | (Data[offset + 0x1F] << 8));
 
+            // Num cabeçalho válido, checksum + complemento = 0xFFFF.
             bool complementOk = (ushort)(checksum + complement) == 0xFFFF;
 
+            // Soma de todos os bytes da ROM (método padrão usado pelos
+            // cartuchos de SNES para o próprio auto-teste).
             uint sum = 0;
             foreach (byte b in Data) sum += b;
             ComputedChecksumGuess = (ushort)sum;

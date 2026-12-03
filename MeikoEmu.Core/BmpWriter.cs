@@ -3,6 +3,11 @@ using System.IO;
 
 namespace MeikoEmu
 {
+    /// <summary>
+    /// Escritor de BMP 24-bit bem simples, sem depender de System.Drawing
+    /// (que não é garantido em todas as plataformas). Usado tanto pelo
+    /// harness de console quanto pelo cache de sprites.
+    /// </summary>
     public static class BmpWriter
     {
         public static void Save(int[] pixelsRgb, int width, int height, string path)
